@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Snowflake Cortex Agent UI</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Instrument+Serif:ital@0;1&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div class="page-glow page-glow-left"></div>
+    <div class="page-glow page-glow-right"></div>
+    <main class="shell">
+      <aside class="rail panel">
+        <p class="eyebrow">Snowflake Cortex Agent</p>
+        <h1>{{ agent_name }}</h1>
+        <p class="lede">
+          Grounded chat over <code>{{ search_service }}</code> with a local interface that
+          can combine Snowflake retrieval, analytics, and optional external tools.
+        </p>
+        <div class="meta">
+          <span>{{ database }}.{{ schema }}</span>
+          <span>Local Docker UI</span>
+          <span>Key-pair auth</span>
+        </div>
+
+        <div class="stat-stack">
+          <div class="stat-card">
+            <span class="stat-label">Enabled tools</span>
+            <strong>{{ enabled_tools | join(", ") }}</strong>
+            <p>Configured at deploy time from environment variables and baked into the agent spec.</p>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">Best-fit prompts</span>
+            <p>Lookup and evidence questions, plus analytics or external lookup if those tools are enabled.</p>
+          </div>
+        </div>
+
+        <div class="prompt-list">
+          <button class="prompt" type="button">Summarize the most expensive orders from Brazil.</button>
+          <button class="prompt" type="button">Which market segment has the highest average order value?</button>
+          <button class="prompt" type="button">Give me a short brief for order 42501.</button>
+          <button class="prompt" type="button">List the strongest evidence for high-value household orders.</button>
+        </div>
+      </aside>
+
+      <section class="workspace panel">
+        <div class="panel-header">
+          <div>
+            <p class="eyebrow">Conversation</p>
+            <h2>Grounded chat</h2>
+          </div>
+          <button id="reset-thread" type="button">New thread</button>
+        </div>
+
+        <div class="status-strip">
+          <div id="thread-meta" class="thread-meta">Thread not started yet.</div>
+          <div id="latency-meta" class="latency-meta">Waiting for your first question.</div>
+        </div>
+
+        <div id="messages" class="messages"></div>
+
+        <form id="chat-form" class="chat-form">
+          <label for="message" class="sr-only">Message</label>
+          <textarea
+            id="message"
+            name="message"
+            rows="4"
+            placeholder="Ask about grounded order evidence, aggregations, custom-tool actions, or recent web context if those tools are enabled."
+            required
+          ></textarea>
+          <div class="actions">
+            <p class="composer-note">Search is always available; Analyst, Web Search, and Generic tools are optional deploy-time add-ons.</p>
+            <button id="send-button" type="submit">Ask agent</button>
+          </div>
+        </form>
+      </section>
+    </main>
+    <script src="/static/app.js"></script>
+  </body>
+</html>
