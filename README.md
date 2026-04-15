@@ -41,9 +41,23 @@ flowchart LR
     A --> R[DATA_AGENT_RUN]
     R --> G[Cortex Agent<br/>TPCH_GROUNDED_AGENT]
     G --> S[Cortex Search Service<br/>TPCH_ORDER_SEARCH]
+    G --> V[Semantic View<br/>TPCH_ORDER_SEMANTIC_VIEW]
+    G --> F[Generic Function<br/>GET_ORDER_BRIEF]
+    G -. optional .-> W[Web Search]
     S --> T[(Grounding Table<br/>TPCH_ORDER_GROUNDING)]
+    V --> T
+    F --> T
     A --> U
 ```
+
+Snowflake wiring in this repo:
+
+- `TPCH_ORDER_GROUNDING` is the shared base table built from `SNOWFLAKE_SAMPLE_DATA.TPCH_SF1`.
+- `TPCH_ORDER_SEARCH` indexes `ORDER_SUMMARY` from that table for semantic retrieval.
+- `TPCH_ORDER_SEMANTIC_VIEW` exposes the same dataset as dimensions, facts, and metrics for Cortex Analyst.
+- `GET_ORDER_BRIEF(order_id)` is a demo SQL UDF that turns one order id into a compact text summary.
+- `TPCH_GROUNDED_AGENT` is created with tool definitions that point at those Snowflake objects.
+- `SNOWFLAKE.CORTEX.DATA_AGENT_RUN(...)` executes the agent, while chat history is persisted separately in `AGENT_CHAT_HISTORY`.
 
 ## Request Flow
 
@@ -58,7 +72,11 @@ FastAPI appends the new user message
   ->
 FastAPI sends only the most recent N turns to SNOWFLAKE.CORTEX.DATA_AGENT_RUN
   ->
-Snowflake agent calls Cortex Search for grounding
+Snowflake agent chooses the best configured tool:
+  - Cortex Search -> TPCH_ORDER_SEARCH -> TPCH_ORDER_GROUNDING
+  - Cortex Analyst -> TPCH_ORDER_SEMANTIC_VIEW
+  - Generic Tool -> GET_ORDER_BRIEF
+  - optional Web Search -> public web
   ->
 Snowflake model returns an answer
   ->
@@ -76,6 +94,12 @@ sequenceDiagram
     participant Run as DATA_AGENT_RUN
     participant Agent as Cortex Agent
     participant Search as Cortex Search
+    participant Analyst as Cortex Analyst
+    participant Generic as Generic Tool
+    participant Web as Web Search
+    participant Ground as TPCH_ORDER_GROUNDING
+    participant View as TPCH_ORDER_SEMANTIC_VIEW
+    participant Func as GET_ORDER_BRIEF
 
     User->>UI: Enter prompt
     UI->>API: POST /api/chat {thread_id, message}
@@ -83,8 +107,27 @@ sequenceDiagram
     Hist-->>API: Prior conversation turns
     API->>Run: Call DATA_AGENT_RUN with recent turns
     Run->>Agent: Execute agent
-    Agent->>Search: Retrieve grounded documents
-    Search-->>Agent: Relevant TPCH order summaries
+    alt Retrieval question
+        Agent->>Search: Retrieve grounded documents
+        Search->>Ground: Search order summaries
+        Ground-->>Search: Matching TPCH order rows
+        Search-->>Agent: Relevant TPCH order summaries
+    else Analytical question
+        Agent->>Analyst: Generate and run SQL
+        Analyst->>View: Query semantic view
+        View-->>Analyst: Aggregated result set
+        Analyst-->>Agent: Structured analytics result
+    else One-order brief
+        Agent->>Generic: Invoke custom tool
+        Generic->>Func: Call GET_ORDER_BRIEF(order_id)
+        Func->>Ground: Lookup matching order
+        Ground-->>Func: Order details
+        Func-->>Generic: Compact text brief
+        Generic-->>Agent: Tool result
+    else Fresh external context
+        Agent->>Web: Search public web
+        Web-->>Agent: Recent external results
+    end
     Agent-->>Run: Final grounded answer
     Run-->>API: JSON response
     API->>Hist: Save user + assistant messages
@@ -115,6 +158,13 @@ This repo now creates two extra demo objects automatically during deploy:
   A semantic view over the TPCH grounding table for Cortex Analyst questions.
 - `AI_AGENT.PUBLIC.GET_ORDER_BRIEF`
   A demo SQL UDF that returns a compact one-order brief for the Generic tool.
+
+How those objects are wired into the agent:
+
+- Tool `SearchOrders` points to `AI_AGENT.PUBLIC.TPCH_ORDER_SEARCH`.
+- Tool `OrderAnalyst` points to `AI_AGENT.PUBLIC.TPCH_ORDER_SEMANTIC_VIEW` and uses the configured warehouse as its execution environment.
+- Tool `CustomTool` points to `AI_AGENT.PUBLIC.GET_ORDER_BRIEF`.
+- Tool `WebSearch` is only added if `SNOWFLAKE_ENABLE_WEB_SEARCH=true`.
 
 ## Why the app uses SQL instead of the REST run endpoint
 
