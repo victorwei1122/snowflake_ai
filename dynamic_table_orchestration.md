@@ -56,12 +56,12 @@ graph TD
 Select your active database in your Snowflake Worksheet, then execute the script below. It will automatically create all components inside the **`DBT`** schema of your current database.
 
 ```sql
+-- Event-driven dynamic table orchestrator with stream-based change detection
 -- =====================================================================
 -- 1. SETUP ENVIRONMENT & REGISTRY TABLES
 -- =====================================================================
 CREATE SCHEMA IF NOT EXISTS DBT;
 
--- Registry to track dynamic table dependency mappings and status
 CREATE TABLE IF NOT EXISTS DBT.DT_UPSTREAM_REGISTRY (
     dt_fqn VARCHAR,
     base_fqn VARCHAR,
@@ -69,14 +69,79 @@ CREATE TABLE IF NOT EXISTS DBT.DT_UPSTREAM_REGISTRY (
     has_change BOOLEAN DEFAULT FALSE
 );
 
--- Table used to consume stream offsets (advances bookmarks)
 CREATE TABLE IF NOT EXISTS DBT.REFRESH_LOG (
     refresh_timestamp TIMESTAMP_TZ,
     dynamic_table_name VARCHAR
 );
 
 -- =====================================================================
--- 2. CREATE THE ORCHESTRATOR PROCEDURE
+-- 2. SETUP PROCEDURE (run once, or when DT topology changes)
+--    Discovers DTs, maps their upstream sources, creates streams.
+-- =====================================================================
+CREATE OR REPLACE PROCEDURE DBT.SETUP_DT_STREAMS()
+RETURNS VARCHAR
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+    c_relations CURSOR FOR 
+        SELECT dt_fqn, base_fqn, stream_name 
+        FROM DBT.DT_UPSTREAM_REGISTRY;
+    sql_cmd VARCHAR;
+    curr_db VARCHAR;
+    stream_count INTEGER := 0;
+BEGIN
+    SELECT CURRENT_DATABASE() INTO :curr_db;
+
+    -- Clear and rebuild registry
+    DELETE FROM DBT.DT_UPSTREAM_REGISTRY;
+
+    INSERT INTO DBT.DT_UPSTREAM_REGISTRY (dt_fqn, base_fqn, stream_name)
+    SELECT 
+        dt,
+        base,
+        :curr_db || '.DBT.STRM_' || clean_dt || '_ON_' || clean_base
+    FROM (
+        SELECT 
+            database_name || '.' || schema_name || '.' || name AS dt,
+            f.value:name::STRING AS base,
+            REPLACE(REPLACE(REPLACE(database_name || '_' || schema_name || '_' || name, '"', ''), '.', '_'), '-', '_') AS clean_dt,
+            REPLACE(REPLACE(REPLACE(f.value:name::STRING, '"', ''), '.', '_'), '-', '_') AS clean_base
+        FROM TABLE(INFORMATION_SCHEMA.DYNAMIC_TABLE_GRAPH_HISTORY()) AS graph,
+             LATERAL FLATTEN(input => graph.inputs) AS f
+        WHERE graph.valid_to IS NULL 
+          AND graph.database_name = :curr_db
+          AND graph.schema_name = 'UDM'
+          AND f.value:kind::STRING != 'DYNAMIC TABLE'
+    );
+
+    -- Create streams on all source tables
+    FOR rec IN c_relations DO
+        sql_cmd := 'CREATE STREAM IF NOT EXISTS ' || rec.stream_name || ' ON TABLE ' || rec.base_fqn;
+        BEGIN
+            EXECUTE IMMEDIATE sql_cmd;
+            stream_count := stream_count + 1;
+        EXCEPTION
+            WHEN OTHER THEN
+                BEGIN
+                    EXECUTE IMMEDIATE 'ALTER TABLE ' || rec.base_fqn || ' SET CHANGE_TRACKING = TRUE';
+                    EXECUTE IMMEDIATE sql_cmd;
+                    stream_count := stream_count + 1;
+                EXCEPTION
+                    WHEN OTHER THEN
+                        NULL;
+                END;
+        END;
+    END FOR;
+
+    RETURN 'Setup complete. Registry has ' || stream_count || ' stream(s) configured.';
+END;
+$$;
+
+-- =====================================================================
+-- 3. LIGHTWEIGHT CHECK PROCEDURE (runs every minute via task)
+--    Batch-checks all streams, then refreshes only changed DTs.
 -- =====================================================================
 CREATE OR REPLACE PROCEDURE DBT.RUN_DT_ORCHESTRATOR()
 RETURNS VARCHAR
@@ -85,145 +150,88 @@ EXECUTE AS CALLER
 AS
 $$
 DECLARE
-    -- Cursor to iterate through all registered dynamic table -> source table mappings
-    c_relations CURSOR FOR 
-        SELECT dt_fqn, base_fqn, stream_name 
-        FROM DBT.DT_UPSTREAM_REGISTRY;
-
-    -- Cursor to find dynamic tables that need a refresh
     c_changed_dts CURSOR FOR 
         SELECT DISTINCT dt_fqn 
         FROM DBT.DT_UPSTREAM_REGISTRY 
         WHERE has_change = TRUE;
 
-    -- Cursor to find all changed streams that need to be consumed/cleared
     c_changed_streams CURSOR FOR 
         SELECT dt_fqn, stream_name 
         FROM DBT.DT_UPSTREAM_REGISTRY 
         WHERE has_change = TRUE;
 
     sql_cmd VARCHAR;
-    has_data BOOLEAN;
+    check_sql VARCHAR;
     refreshed_list VARCHAR := '';
-    curr_db VARCHAR;
 BEGIN
-    -- Fetch the database currently in context
-    SELECT CURRENT_DATABASE() INTO :curr_db;
+    -- Reset change flags from previous run
+    UPDATE DBT.DT_UPSTREAM_REGISTRY SET has_change = FALSE WHERE has_change = TRUE;
 
-    -- Step A: Clear the registry table for this run
-    DELETE FROM DBT.DT_UPSTREAM_REGISTRY;
+    -- Build a single query that checks ALL streams at once into a temp table
+    SELECT LISTAGG(
+        'SELECT \'' || stream_name || '\' AS stream_name, SYSTEM$STREAM_HAS_DATA(\'' || stream_name || '\')::BOOLEAN AS has_data',
+        ' UNION ALL '
+    ) INTO :check_sql
+    FROM DBT.DT_UPSTREAM_REGISTRY;
 
-    -- Step B: Re-populate registry with current running dynamic tables in UDM schema and their upstream inputs
-    INSERT INTO DBT.DT_UPSTREAM_REGISTRY (dt_fqn, base_fqn, stream_name)
-    SELECT 
-        dt,
-        base,
-        curr_db || '.DBT.STRM_' || clean_dt || '_ON_' || clean_base
-    FROM (
-        SELECT 
-            database_name || '.' || schema_name || '.' || name AS dt,
-            f.value:DATABASE_NAME::STRING || '.' || f.value:SCHEMA_NAME::STRING || '.' || f.value:NAME::STRING AS base,
-            REPLACE(REPLACE(REPLACE(dt, '"', ''), '.', '_'), '-', '_') AS clean_dt,
-            REPLACE(REPLACE(REPLACE(base, '"', ''), '.', '_'), '-', '_') AS clean_base
-        FROM TABLE(INFORMATION_SCHEMA.DYNAMIC_TABLE_GRAPH_HISTORY()) AS graph,
-             LATERAL FLATTEN(input => graph.inputs) AS f
-        WHERE graph.valid_to IS NULL 
-          AND graph.scheduling_state = 'RUNNING'
-          AND graph.database_name = :curr_db
-          AND graph.schema_name = 'UDM' -- Target ONLY dynamic tables inside UDM schema
-          -- Ignore dynamic tables dependent on other dynamic tables (Snowflake cascades these automatically)
-          AND f.value:OBJECT_TYPE::STRING != 'DYNAMIC TABLE'
-    );
-
-    -- Step C: Loop relations to ensure STREAMS exist and check for changes
-    FOR rec IN c_relations DO
-        -- 1. Automatically change Target Lag to DOWNSTREAM to prevent automatic warehouse wake-up
+    -- Execute batch check into temp table, then bulk-update registry
+    IF (check_sql IS NOT NULL AND LEN(check_sql) > 0) THEN
         BEGIN
-            EXECUTE IMMEDIATE 'ALTER DYNAMIC TABLE ' || rec.dt_fqn || ' SET TARGET_LAG = DOWNSTREAM';
+            EXECUTE IMMEDIATE 'CREATE OR REPLACE TEMPORARY TABLE DBT.TEMP_STREAM_CHECK AS ' || check_sql;
+            UPDATE DBT.DT_UPSTREAM_REGISTRY reg
+            SET has_change = TRUE
+            WHERE reg.stream_name IN (
+                SELECT stream_name FROM DBT.TEMP_STREAM_CHECK WHERE has_data = TRUE
+            );
         EXCEPTION
             WHEN OTHER THEN
-                NULL; -- Ignore if the caller role lacks permissions to modify target lag
+                NULL;
         END;
+    END IF;
 
-        -- 2. Ensure the stream exists in DBT schema
-        sql_cmd := 'CREATE STREAM IF NOT EXISTS ' || rec.stream_name || ' ON TABLE ' || rec.base_fqn;
-        BEGIN
-            EXECUTE IMMEDIATE sql_cmd;
-        EXCEPTION
-            WHEN OTHER THEN
-                -- If it fails, enable Change Tracking on base table first, then create the stream
-                BEGIN
-                    EXECUTE IMMEDIATE 'ALTER TABLE ' || rec.base_fqn || ' SET CHANGE_TRACKING = TRUE';
-                    EXECUTE IMMEDIATE sql_cmd;
-                EXCEPTION
-                    WHEN OTHER THEN
-                        NULL; -- Skip if the object type doesn't support streams (e.g. view without change tracking enabled)
-                END;
-        END;
-
-        -- 3. Evaluate if stream has changes (processed in Cloud Services, stays fast)
-        has_data := FALSE;
-        BEGIN
-            sql_cmd := 'SELECT SYSTEM$STREAM_HAS_DATA(\'' || rec.stream_name || '\')';
-            EXECUTE IMMEDIATE sql_cmd INTO :has_data;
-        EXCEPTION
-            WHEN OTHER THEN
-                has_data := FALSE;
-        END;
-
-        -- 4. Mark as changed in registry if stream contains data
-        IF (has_data = TRUE) THEN
-            UPDATE DBT.DT_UPSTREAM_REGISTRY 
-            SET has_change = TRUE 
-            WHERE dt_fqn = rec.dt_fqn AND base_fqn = rec.base_fqn;
-        END IF;
-    END FOR;
-
-    -- Step D: Refresh all dynamic tables that have detected changes
+    -- Refresh dynamic tables that have upstream changes and log them
     FOR rec_dt IN c_changed_dts DO
         sql_cmd := 'ALTER DYNAMIC TABLE ' || rec_dt.dt_fqn || ' REFRESH';
         BEGIN
             EXECUTE IMMEDIATE sql_cmd;
             refreshed_list := refreshed_list || rec_dt.dt_fqn || ', ';
+            -- Log the refresh immediately
+            LET v_refreshed_dt VARCHAR := rec_dt.dt_fqn;
+            INSERT INTO DBT.REFRESH_LOG (refresh_timestamp, dynamic_table_name)
+            VALUES (CURRENT_TIMESTAMP(), :v_refreshed_dt);
         EXCEPTION
             WHEN OTHER THEN
-                NULL; -- Skip if refresh fails
+                NULL;
         END;
     END FOR;
 
-    -- Step E: Consume all changed streams to advance their offsets (marking changes as processed)
+    -- Consume changed streams to advance offsets
     FOR rec_strm IN c_changed_streams DO
-        sql_cmd := 'INSERT INTO DBT.REFRESH_LOG (refresh_timestamp, dynamic_table_name) ' ||
-                   'SELECT CURRENT_TIMESTAMP(), \'' || rec_strm.dt_fqn || '\' FROM ' || rec_strm.stream_name || ' LIMIT 1';
         BEGIN
+            sql_cmd := 'CREATE OR REPLACE TEMPORARY TABLE DBT.TEMP_STREAM_CONSUME AS SELECT 1 FROM ' || rec_strm.stream_name || ' LIMIT 1';
             EXECUTE IMMEDIATE sql_cmd;
         EXCEPTION
             WHEN OTHER THEN
-                NULL; -- Skip if stream offset cannot be advanced
+                NULL;
         END;
     END FOR;
 
-    -- Step F: Return results summary
     IF (LEN(refreshed_list) > 0) THEN
-        RETURN 'Successfully refreshed: ' || SUBSTR(refreshed_list, 1, LEN(refreshed_list) - 2);
+        RETURN 'Refreshed: ' || SUBSTR(refreshed_list, 1, LEN(refreshed_list) - 2);
     ELSE
-        RETURN 'No dynamic tables required refreshing.';
+        RETURN 'No changes detected.';
     END IF;
 END;
 $$;
 
 -- =====================================================================
--- 3. CREATE THE SINGLE ORCHESTRATION TASK (SERVERLESS RECOMMENDED)
+-- 4. CREATE TASK (runs the lightweight check every minute)
 -- =====================================================================
--- We omit the WAREHOUSE parameter to make this a Serverless Task.
--- Serverless tasks are billed per-second, which is perfect for short-running tasks
--- and avoids the cost of keeping a dedicated virtual warehouse active 24/7.
 CREATE OR REPLACE TASK DBT.TSK_DT_ORCHESTRATOR
-  SCHEDULE = '1 MINUTE' -- Runs check frequency
+  SCHEDULE = '1 MINUTE'
 AS
   CALL DBT.RUN_DT_ORCHESTRATOR();
 
--- Resume the task to activate orchestration
 ALTER TASK DBT.TSK_DT_ORCHESTRATOR RESUME;
 ```
 
