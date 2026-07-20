@@ -56,12 +56,18 @@ graph TD
 Select your active database in your Snowflake Worksheet, then execute the script below. It will automatically create all components inside the **`DBT`** schema of your current database.
 
 ```sql
--- Event-driven dynamic table orchestrator with stream-based change detection
 -- =====================================================================
 -- 1. SETUP ENVIRONMENT & REGISTRY TABLES
 -- =====================================================================
+-- The DBT schema holds all orchestration objects (registry, logs, streams, task).
 CREATE SCHEMA IF NOT EXISTS DBT;
 
+-- DT_UPSTREAM_REGISTRY: maps each dynamic table to its upstream source tables.
+-- Each row = one stream watching one source table for one DT.
+--   dt_fqn      = the dynamic table that needs refreshing (e.g. HWMHTST1.UDM.ACCOUNTS)
+--   base_fqn    = the source table being watched (e.g. HWMHTST1."PWMS-HWMHTST1_DBO".ACCACCOUNT)
+--   stream_name = the stream created on that source table for this DT
+--   has_change  = flag set to TRUE when the stream detects new data (reset each task cycle)
 CREATE TABLE IF NOT EXISTS DBT.DT_UPSTREAM_REGISTRY (
     dt_fqn VARCHAR,
     base_fqn VARCHAR,
@@ -69,14 +75,17 @@ CREATE TABLE IF NOT EXISTS DBT.DT_UPSTREAM_REGISTRY (
     has_change BOOLEAN DEFAULT FALSE
 );
 
+-- REFRESH_LOG: audit trail of every DT refresh triggered by the orchestrator.
+-- Use this to verify the pipeline is working and track refresh frequency.
 CREATE TABLE IF NOT EXISTS DBT.REFRESH_LOG (
     refresh_timestamp TIMESTAMP_TZ,
     dynamic_table_name VARCHAR
 );
 
 -- =====================================================================
--- 2. SETUP PROCEDURE (run once, or when DT topology changes)
---    Discovers DTs, maps their upstream sources, creates streams.
+-- 2. SETUP PROCEDURE (run once, or re-run when DT topology changes)
+--    Auto-discovers all DTs in the UDM schema, maps their upstream base
+--    tables (excluding other DTs), and creates a stream on each source.
 -- =====================================================================
 CREATE OR REPLACE PROCEDURE DBT.SETUP_DT_STREAMS()
 RETURNS VARCHAR
@@ -92,11 +101,18 @@ DECLARE
     curr_db VARCHAR;
     stream_count INTEGER := 0;
 BEGIN
+    -- Capture current database so we can build fully-qualified names
     SELECT CURRENT_DATABASE() INTO :curr_db;
 
-    -- Clear and rebuild registry
+    -- Wipe and rebuild the registry from scratch using DT graph metadata.
+    -- This ensures we always reflect the current DT topology.
     DELETE FROM DBT.DT_UPSTREAM_REGISTRY;
 
+    -- Query DYNAMIC_TABLE_GRAPH_HISTORY to discover:
+    --   - All DTs in the UDM schema (valid_to IS NULL = current version)
+    --   - Their input dependencies (flattened from the "inputs" array)
+    --   - Only base tables (kind != 'DYNAMIC TABLE') to avoid DT-on-DT streams
+    -- For each (DT, source table) pair, we generate a deterministic stream name.
     INSERT INTO DBT.DT_UPSTREAM_REGISTRY (dt_fqn, base_fqn, stream_name)
     SELECT 
         dt,
@@ -116,7 +132,8 @@ BEGIN
           AND f.value:kind::STRING != 'DYNAMIC TABLE'
     );
 
-    -- Create streams on all source tables
+    -- Now create a stream on each source table.
+    -- If the table doesn't have change tracking enabled, we enable it first.
     FOR rec IN c_relations DO
         sql_cmd := 'CREATE STREAM IF NOT EXISTS ' || rec.stream_name || ' ON TABLE ' || rec.base_fqn;
         BEGIN
@@ -124,12 +141,15 @@ BEGIN
             stream_count := stream_count + 1;
         EXCEPTION
             WHEN OTHER THEN
+                -- Stream creation failed — likely because change tracking isn't enabled.
+                -- Enable it and retry.
                 BEGIN
                     EXECUTE IMMEDIATE 'ALTER TABLE ' || rec.base_fqn || ' SET CHANGE_TRACKING = TRUE';
                     EXECUTE IMMEDIATE sql_cmd;
                     stream_count := stream_count + 1;
                 EXCEPTION
                     WHEN OTHER THEN
+                        -- Table might not exist or we lack permissions — skip it
                         NULL;
                 END;
         END;
@@ -140,8 +160,19 @@ END;
 $$;
 
 -- =====================================================================
--- 3. LIGHTWEIGHT CHECK PROCEDURE (runs every minute via task)
---    Batch-checks all streams, then refreshes only changed DTs.
+-- 3. ORCHESTRATOR PROCEDURE (runs every minute via task)
+--
+--    This is the core event-driven loop:
+--      Step A: Reset all has_change flags from the previous cycle
+--      Step B: Check each stream individually for new data
+--              (individual checks prevent one bad/missing stream from
+--               blocking detection on all other streams)
+--      Step C: For each DT that has at least one changed upstream,
+--              issue ALTER DYNAMIC TABLE ... REFRESH and log it
+--      Step D: Consume the streams to advance their offsets
+--              (so the same change isn't detected again next cycle)
+--      Step E: Return a status message listing what was refreshed
+--              and any streams that were skipped due to errors
 -- =====================================================================
 CREATE OR REPLACE PROCEDURE DBT.RUN_DT_ORCHESTRATOR()
 RETURNS VARCHAR
@@ -150,62 +181,86 @@ EXECUTE AS CALLER
 AS
 $$
 DECLARE
+    -- Cursor to iterate over ALL registered streams (for Step B)
+    c_streams CURSOR FOR 
+        SELECT stream_name 
+        FROM DBT.DT_UPSTREAM_REGISTRY;
+
+    -- Cursor to get distinct DTs that need refreshing (for Step C)
     c_changed_dts CURSOR FOR 
         SELECT DISTINCT dt_fqn 
         FROM DBT.DT_UPSTREAM_REGISTRY 
         WHERE has_change = TRUE;
 
+    -- Cursor to get streams that had changes (for Step D - consuming)
     c_changed_streams CURSOR FOR 
         SELECT dt_fqn, stream_name 
         FROM DBT.DT_UPSTREAM_REGISTRY 
         WHERE has_change = TRUE;
 
     sql_cmd VARCHAR;
-    check_sql VARCHAR;
+    has_data_result VARCHAR;
     refreshed_list VARCHAR := '';
+    skipped_list VARCHAR := '';
 BEGIN
-    -- Reset change flags from previous run
+    -- ─── Step A: Reset change flags ───────────────────────────────────
+    -- Clear flags from previous run so we start with a clean slate.
+    -- This ensures we only detect NEW changes since the last cycle.
     UPDATE DBT.DT_UPSTREAM_REGISTRY SET has_change = FALSE WHERE has_change = TRUE;
 
-    -- Build a single query that checks ALL streams at once into a temp table
-    SELECT LISTAGG(
-        'SELECT \'' || stream_name || '\' AS stream_name, SYSTEM$STREAM_HAS_DATA(\'' || stream_name || '\')::BOOLEAN AS has_data',
-        ' UNION ALL '
-    ) INTO :check_sql
-    FROM DBT.DT_UPSTREAM_REGISTRY;
-
-    -- Execute batch check into temp table, then bulk-update registry
-    IF (check_sql IS NOT NULL AND LEN(check_sql) > 0) THEN
+    -- ─── Step B: Check each stream individually ───────────────────────
+    -- We check streams one at a time rather than in a single batch UNION ALL.
+    -- WHY: If any stream is invalid (dropped table, missing permissions),
+    -- a batch approach would fail entirely and silently skip ALL streams.
+    -- Individual checks isolate failures — bad streams get reported, good ones proceed.
+    FOR rec IN c_streams DO
         BEGIN
-            EXECUTE IMMEDIATE 'CREATE OR REPLACE TEMPORARY TABLE DBT.TEMP_STREAM_CHECK AS ' || check_sql;
-            UPDATE DBT.DT_UPSTREAM_REGISTRY reg
-            SET has_change = TRUE
-            WHERE reg.stream_name IN (
-                SELECT stream_name FROM DBT.TEMP_STREAM_CHECK WHERE has_data = TRUE
-            );
+            LET v_stream VARCHAR := rec.stream_name;
+            -- SYSTEM$STREAM_HAS_DATA returns 'true'/'false' as VARCHAR
+            -- We UPPER() it for reliable comparison
+            sql_cmd := 'SELECT UPPER(SYSTEM$STREAM_HAS_DATA(''' || rec.stream_name || '''))';
+            LET res RESULTSET := (EXECUTE IMMEDIATE :sql_cmd);
+            LET cur CURSOR FOR res;
+            OPEN cur;
+            FETCH cur INTO has_data_result;
+            CLOSE cur;
+            IF (has_data_result = 'TRUE') THEN
+                -- Mark this stream's DT as needing a refresh
+                UPDATE DBT.DT_UPSTREAM_REGISTRY 
+                SET has_change = TRUE 
+                WHERE stream_name = :v_stream;
+            END IF;
         EXCEPTION
             WHEN OTHER THEN
-                NULL;
+                -- Stream is invalid/missing — track it for reporting but don't fail
+                skipped_list := skipped_list || rec.stream_name || ', ';
         END;
-    END IF;
+    END FOR;
 
-    -- Refresh dynamic tables that have upstream changes and log them
+    -- ─── Step C: Refresh DTs that have upstream changes ───────────────
+    -- ALTER DYNAMIC TABLE ... REFRESH triggers an immediate manual refresh
+    -- on suspended DTs. This works because our DTs use SUSPEND + manual refresh
+    -- (event-driven) rather than Snowflake's automatic scheduler.
     FOR rec_dt IN c_changed_dts DO
-        sql_cmd := 'ALTER DYNAMIC TABLE ' || rec_dt.dt_fqn || ' REFRESH';
         BEGIN
+            sql_cmd := 'ALTER DYNAMIC TABLE ' || rec_dt.dt_fqn || ' REFRESH';
             EXECUTE IMMEDIATE sql_cmd;
             refreshed_list := refreshed_list || rec_dt.dt_fqn || ', ';
-            -- Log the refresh immediately
+            -- Log the refresh for audit/observability
             LET v_refreshed_dt VARCHAR := rec_dt.dt_fqn;
             INSERT INTO DBT.REFRESH_LOG (refresh_timestamp, dynamic_table_name)
             VALUES (CURRENT_TIMESTAMP(), :v_refreshed_dt);
         EXCEPTION
             WHEN OTHER THEN
+                -- DT might be dropped or have errors in its definition — skip
                 NULL;
         END;
     END FOR;
 
-    -- Consume changed streams to advance offsets
+    -- ─── Step D: Consume streams to advance offsets ───────────────────
+    -- Reading from a stream advances its offset, so the same rows won't
+    -- be detected again on the next cycle. We SELECT into a temp table
+    -- (LIMIT 1 for speed) just to trigger the offset advancement.
     FOR rec_strm IN c_changed_streams DO
         BEGIN
             sql_cmd := 'CREATE OR REPLACE TEMPORARY TABLE DBT.TEMP_STREAM_CONSUME AS SELECT 1 FROM ' || rec_strm.stream_name || ' LIMIT 1';
@@ -216,23 +271,41 @@ BEGIN
         END;
     END FOR;
 
+    -- ─── Step E: Build and return status message ──────────────────────
+    LET result VARCHAR := '';
     IF (LEN(refreshed_list) > 0) THEN
-        RETURN 'Refreshed: ' || SUBSTR(refreshed_list, 1, LEN(refreshed_list) - 2);
+        result := 'Refreshed: ' || SUBSTR(refreshed_list, 1, LEN(refreshed_list) - 2);
     ELSE
-        RETURN 'No changes detected.';
+        result := 'No changes detected.';
     END IF;
+    IF (LEN(skipped_list) > 0) THEN
+        result := result || ' | Skipped invalid streams: ' || SUBSTR(skipped_list, 1, LEN(skipped_list) - 2);
+    END IF;
+    RETURN result;
 END;
 $$;
 
 -- =====================================================================
--- 4. CREATE TASK (runs the lightweight check every minute)
+-- 4. CREATE TASK (serverless, runs the orchestrator every minute)
+--    No warehouse needed — uses Snowflake-managed compute.
+--    The task polls streams; if no changes exist, it returns quickly
+--    with minimal cost (~1-2 seconds of serverless compute).
 -- =====================================================================
 CREATE OR REPLACE TASK DBT.TSK_DT_ORCHESTRATOR
   SCHEDULE = '1 MINUTE'
 AS
   CALL DBT.RUN_DT_ORCHESTRATOR();
 
+-- Resume the task so it starts running on schedule
 ALTER TASK DBT.TSK_DT_ORCHESTRATOR RESUME;
+
+-- =====================================================================
+-- 5. INITIAL SETUP (run once to populate registry and create streams)
+--    After this, the system is fully autonomous:
+--      Source table change → Stream detects it → Task fires →
+--      Orchestrator refreshes the right DTs → Log records it
+-- =====================================================================
+CALL DBT.SETUP_DT_STREAMS();
 ```
 
 ---
